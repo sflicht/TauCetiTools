@@ -1682,7 +1682,10 @@ export class RepositoryState extends DurableObject<Env> {
     // One full weighted cycle in four keeps oldest-first ordering in every
     // lane, including installations whose cycle length is divisible by four.
     const omit=this.excludeRepairKeys(excluded);
-    const job=(await this.store.exec<any>("SELECT * FROM jobs WHERE due<=? AND lease_until<=?"+omit.sql+" ORDER BY CASE WHEN lane=? AND (lane!='requested' OR requested_at IS NOT NULL) THEN 0 WHEN lane='requested' AND (requested_at IS NOT NULL OR ?='requested') THEN 1 WHEN lane='active' THEN 2 WHEN lane='requested' THEN 3 WHEN lane='verification' THEN 4 ELSE 5 END,CASE WHEN ? AND lane='requested' THEN COALESCE(requested_at,0) ELSE 0 END DESC,CASE WHEN ? AND (lane!='requested' OR requested_at IS NULL) THEN CASE WHEN key='open_prs:{}' THEN -2 WHEN key LIKE 'pr:%' THEN -1 ELSE 0 END ELSE 0 END,due,key LIMIT 1",now,now,...omit.bindings,preferred,preferred,Number(fresh),Number(Math.floor(turn/settings(this.env).weights.reduce((a,b)=>a+b,0))%4!==0))).toArray()[0];
+    // Verification leaders stay oldest-due. The open_prs / pr:* boost still
+    // applies in the requested and active lanes, but it must not outrank an
+    // overdue issue_comments or review_threads history.
+    const job=(await this.store.exec<any>("SELECT * FROM jobs WHERE due<=? AND lease_until<=?"+omit.sql+" ORDER BY CASE WHEN lane=? AND (lane!='requested' OR requested_at IS NOT NULL) THEN 0 WHEN lane='requested' AND (requested_at IS NOT NULL OR ?='requested') THEN 1 WHEN lane='active' THEN 2 WHEN lane='requested' THEN 3 WHEN lane='verification' THEN 4 ELSE 5 END,CASE WHEN ? AND lane='requested' THEN COALESCE(requested_at,0) ELSE 0 END DESC,CASE WHEN ? AND lane!='verification' AND (lane!='requested' OR requested_at IS NULL) THEN CASE WHEN key='open_prs:{}' THEN -2 WHEN key LIKE 'pr:%' THEN -1 ELSE 0 END ELSE 0 END,due,key LIMIT 1",now,now,...omit.bindings,preferred,preferred,Number(fresh),Number(Math.floor(turn/settings(this.env).weights.reduce((a,b)=>a+b,0))%4!==0))).toArray()[0];
     if(job)await this.setMeta('repair_turn',turn+1);
     if(job?.lane==='requested' && job.requested_at)await this.setMeta('requested_turn',requestedTurn+1);
     return job;

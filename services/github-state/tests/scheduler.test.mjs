@@ -319,6 +319,51 @@ test('all four lanes get their configured share and leased work is excluded',asy
  } finally {await db.close();}
 });
 
+test('verification leaders prefer overdue comment histories over slightly overdue PR headers',async()=>{
+ const {state,db,insert}=await fixture();
+ try{
+  const now=Date.now();
+  for(let n=1;n<=8;n++){
+   await insert('pr',n,20,now-30*60000);
+   await db.prepare("UPDATE jobs SET lane='verification' WHERE key=?").run('pr:'+JSON.stringify({number:n}));
+  }
+  for(const operation of ['issue_comments','review_threads']){
+   await insert(operation,1,20,now-60*3600000);
+   await db.prepare("UPDATE jobs SET lane='verification' WHERE key=?").run(operation+':{"number":1}');
+  }
+  // Turn 15 is a verification share and a header-boost cycle.
+  await state.setMeta('repair_turn',15);
+  const first=await state.nextJob();
+  assert.equal(first.lane,'verification');
+  assert.match(first.key,/^(issue_comments|review_threads):/);
+  await db.prepare('UPDATE jobs SET due=? WHERE key=?').run(now+3600000,first.key);
+  await state.setMeta('repair_turn',16);
+  const second=await state.nextJob();
+  assert.match(second.key,/^(issue_comments|review_threads):/);
+ }finally{await db.close();}
+});
+
+test('requested and active lanes keep the open PR header boost',async()=>{
+ const {state,db}=await fixture();
+ try{
+  const now=Date.now();
+  const add=(key,lane,due,requested=null)=>db.prepare('INSERT INTO jobs(key,query,priority,due,lane,requested_at) VALUES(?,?,?,?,?,?)').run(key,JSON.stringify({operation:key.split(':')[0]}),0,due,lane,requested);
+  add('files:{"number":1}','active',now-60*3600000);
+  add('open_prs:{}','active',now-30*60000);
+  add('pr:{"number":2}','active',now-30*60000);
+  await state.setMeta('repair_turn',15);
+  assert.equal((await state.nextJob()).key,'open_prs:{}');
+  await db.prepare("UPDATE jobs SET due=? WHERE key='open_prs:{}'").run(now+3600000);
+  await state.setMeta('repair_turn',16);
+  assert.equal((await state.nextJob()).key,'pr:{"number":2}');
+  await db.prepare('DELETE FROM jobs').run();
+  add('files:{"number":3}','requested',now-60*3600000);
+  add('pr:{"number":4}','requested',now-30*60000);
+  await state.setMeta('repair_turn',15);
+  assert.equal((await state.nextJob()).key,'pr:{"number":4}');
+ }finally{await db.close();}
+});
+
 test('late R2 encoding cannot overwrite a webhook and replaced leases cannot publish coverage',async()=>{
  const {state,db,env}=(await fixture());
  try {
