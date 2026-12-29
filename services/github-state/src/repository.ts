@@ -579,11 +579,30 @@ export class RepositoryState extends DurableObject<Env> {
     const cache=new ReadCacheStore(this.store);this.store=cache;
     const kind=this.kind(q),ids=rows.flatMap(row=>{const id=q.operation==='files'?String(q.args?.number)+':'+String(row.filename):this.id(q.operation,row);return kind==='pr'?[id,queryKey({operation:'pr',args:{number:row.number}})]:[id];});
     if(q.args?.number){const parent=String(q.args.number),found=(await cache.exec("SELECT id FROM resources WHERE kind='pr' AND id=?",parent)).toArray();cache.seed("SELECT id FROM resources WHERE kind='pr' AND id=?",[parent],found);}
+    const membershipKeys=q.operation==='issue_comment_delta'
+      ?[...new Set(rows.flatMap(row=>{const number=String(row.issue_url || '').match(/\/issues\/([1-9][0-9]*)$/)?.[1];return number?this.commentHistoryKeys('issue_comments',number):[];}))]
+      :[queryKey(q),...(['pr_delta','issue_delta'].includes(q.operation)?[queryKey({operation:q.operation==='pr_delta'?'open_prs':'open_issues'})]:[])];
+    if(q.operation==='issue_comment_delta'){
+      const parents=[...new Set(rows.flatMap(row=>{const number=String(row.issue_url || '').match(/\/issues\/([1-9][0-9]*)$/)?.[1];return number?[number]:[];}))];
+      for(let offset=0;offset<parents.length;offset+=256){
+        const chunk=parents.slice(offset,offset+256);
+        const found=(await cache.exec("SELECT id FROM resources WHERE kind='pr' AND id IN ("+chunk.map(()=>'?').join(',')+")",...chunk)).toArray();
+        for(const parent of chunk){
+          cache.seed("SELECT id FROM resources WHERE kind='pr' AND id=?",[parent],found.filter(row=>row.id===parent));
+          for(const key of this.commentHistoryKeys('issue_comments',parent)){
+            const collections=(await cache.exec('SELECT key FROM collections WHERE key=?',key)).toArray();
+            cache.seed('SELECT key FROM collections WHERE key=?',[key],collections);
+          }
+          const fence=(await cache.exec('SELECT value FROM meta WHERE key=?','comment_fence:issue_comments:'+decimalArgument(parent))).toArray();
+          cache.seed('SELECT value FROM meta WHERE key=?',['comment_fence:issue_comments:'+decimalArgument(parent)],fence);
+        }
+      }
+    }
     for(let offset=0;offset<ids.length;offset+=256) {
       const chunk=ids.slice(offset,offset+256);
       const stored=(await cache.batch(this.heavyBatch([{sql:'SELECT * FROM resources WHERE kind=? AND id IN ('+chunk.map(()=>'?').join(',')+')',bindings:[kind,...chunk]},
-        {sql:'SELECT collection,id FROM members WHERE collection IN ('+(['pr_delta','issue_delta'].includes(q.operation)?'?,?':'?')+') AND id IN ('+chunk.map(()=>'?').join(',')+')',bindings:[queryKey(q),...(['pr_delta','issue_delta'].includes(q.operation)?[queryKey({operation:q.operation==='pr_delta'?'open_prs':'open_issues'})]:[]),...chunk]}])));
-      for(const id of chunk){const found=stored[0].toArray().filter(r=>r.id===id);cache.seed('SELECT * FROM resources WHERE kind=? AND id=?',[kind,id],found);cache.seed('SELECT data,updated,observed FROM resources WHERE kind=? AND id=?',[kind,id],found);cache.seed('SELECT data,tombstone FROM resources WHERE kind=? AND id=?',[kind,id],found);for(const key of [queryKey(q),...(['pr_delta','issue_delta'].includes(q.operation)?[queryKey({operation:q.operation==='pr_delta'?'open_prs':'open_issues'})]:[])])cache.seed('SELECT id FROM members WHERE collection=? AND id=?',[key,id],stored[1].toArray().filter(r=>r.id===id && r.collection===key));}
+        {sql:'SELECT collection,id FROM members WHERE collection IN ('+(membershipKeys.length?membershipKeys.map(()=>'?').join(','):'?')+') AND id IN ('+chunk.map(()=>'?').join(',')+')',bindings:[...(membershipKeys.length?membershipKeys:['']),...chunk]}])));
+      for(const id of chunk){const found=stored[0].toArray().filter(r=>r.id===id);cache.seed('SELECT * FROM resources WHERE kind=? AND id=?',[kind,id],found);cache.seed('SELECT data,updated,observed FROM resources WHERE kind=? AND id=?',[kind,id],found);cache.seed('SELECT data,tombstone FROM resources WHERE kind=? AND id=?',[kind,id],found);cache.seed('SELECT data,tombstone,observed FROM resources WHERE kind=? AND id=?',[kind,id],found);for(const key of membershipKeys)cache.seed('SELECT id FROM members WHERE collection=? AND id=?',[key,id],stored[1].toArray().filter(r=>r.id===id && r.collection===key));}
     }
   }
   async *publicationRows(q:Query,rows:any[],source:RepositoryStore,metadataOnly=false):AsyncGenerator<any> {
@@ -741,6 +760,9 @@ export class RepositoryState extends DurableObject<Env> {
     // Comment updates and refresh starts can share one millisecond. Treat that
     // boundary conservatively: a later refresh can reconcile it safely.
     const commentKind=kind==='issue_comments' || kind==='review_comments';
+    // Comment writers are ordered by the read start captured before the HTTP
+    // read, not by the later publication clock. A webhook keeps precedence on
+    // a shared millisecond so a same-start refresh cannot erase it.
     if (!fromEvent && old && (old.observed > started || commentKind && received>0 && old.observed===started)) return kind==='pr' && equivalentPR(await this.decode(old.data),data);
     if ((kind!=='pr' || fromEvent) && old?.updated && updated && old.updated > updated) return false;
     if (old?.updated && updated===old.updated && old.tombstone && !deleted) return false;
@@ -759,17 +781,18 @@ export class RepositoryState extends DurableObject<Env> {
     if(!this.store.transactional)old=(await this.store.exec<any>('SELECT * FROM resources WHERE kind=? AND id=?',kind,id)).toArray()[0];
     if (!fromEvent && old && (old.observed>started || commentKind && received>0 && old.observed===started) || (kind!=='pr' || fromEvent) && old?.updated && updated && old.updated>updated || old?.updated && updated===old.updated && old.tombstone && !deleted) return false;
     if (kind==='pr' && /^[1-9][0-9]*$/.test(id) && data?.headRefOid) await this.store.exec('INSERT OR IGNORE INTO head_prs VALUES(?,?)',data.headRefOid,id);
+    const stamp=commentKind?started:Date.now();
     if (old && JSON.stringify(oldStored)===plain && Boolean(old.tombstone)===deleted) {
-      if(encoded===old.data)await this.store.exec('UPDATE resources SET observed=? WHERE kind=? AND id=?',Date.now(),kind,id);
-      else await this.store.exec('UPDATE resources SET data=?,observed=? WHERE kind=? AND id=?',encoded,Date.now(),kind,id);
+      if(encoded===old.data)await this.store.exec('UPDATE resources SET observed=? WHERE kind=? AND id=?',stamp,kind,id);
+      else await this.store.exec('UPDATE resources SET data=?,observed=? WHERE kind=? AND id=?',encoded,stamp,kind,id);
       if(this.store instanceof ReadCacheStore)this.store.seed('SELECT data,tombstone FROM resources WHERE kind=? AND id=?',[kind,id],[{data:encoded,tombstone:Number(deleted)}]);
       return true;
     }
     const rev = (await this.nextRevision(kind,id,deleted));
     const resourceWrite=this.store.backend==='postgres'
-      ?old?{sql:'UPDATE resources SET parent=?,data=?,updated=?,observed=?,revision=?,tombstone=? WHERE kind=? AND id=?',bindings:[parent,encoded,updated,Date.now(),rev,Number(deleted),kind,id]}
-        :{sql:'INSERT INTO resources VALUES(?,?,?,?,?,?,?,?)',bindings:[kind,id,parent,encoded,updated,Date.now(),rev,Number(deleted)]}
-      :{sql:'INSERT INTO resources VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET parent=excluded.parent,data=excluded.data,updated=excluded.updated,observed=excluded.observed,revision=excluded.revision,tombstone=excluded.tombstone',bindings:[kind,id,parent,encoded,updated,Date.now(),rev,Number(deleted)]};
+      ?old?{sql:'UPDATE resources SET parent=?,data=?,updated=?,observed=?,revision=?,tombstone=? WHERE kind=? AND id=?',bindings:[parent,encoded,updated,stamp,rev,Number(deleted),kind,id]}
+        :{sql:'INSERT INTO resources VALUES(?,?,?,?,?,?,?,?)',bindings:[kind,id,parent,encoded,updated,stamp,rev,Number(deleted)]}
+      :{sql:'INSERT INTO resources VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET parent=excluded.parent,data=excluded.data,updated=excluded.updated,observed=excluded.observed,revision=excluded.revision,tombstone=excluded.tombstone',bindings:[kind,id,parent,encoded,updated,stamp,rev,Number(deleted)]};
     const writes:{sql:string,bindings:(string|number)[]}[]=[resourceWrite];
     if(kind==='pr' && /^[1-9][0-9]*$/.test(id))writes.push({sql:'INSERT INTO survey_inventory VALUES(?,?) ON CONFLICT(number) DO UPDATE SET data=excluded.data',bindings:[id,JSON.stringify(compactPR(data))]});
     await this.store.batch(writes);
@@ -786,12 +809,57 @@ export class RepositoryState extends DurableObject<Env> {
     }
     return true;
   }
+  commentHistoryKeys(operation:string,number:string|number): string[] {
+    const canonical=queryKey({operation,args:{number:decimalArgument(String(number))}});
+    const text=queryKey({operation,args:{number:String(number)}});
+    return canonical===text?[canonical]:[canonical,text];
+  }
+  async commentHistoryFence(operation:string,number:string|number): Promise<number> {
+    return Number(await this.meta('comment_fence:'+operation+':'+decimalArgument(String(number))) || 0);
+  }
+  async recordCommentHistoryFence(operation:string,number:string|number,started:number): Promise<void> {
+    const current=await this.commentHistoryFence(operation,number);
+    if(started>=current)await this.setMeta('comment_fence:'+operation+':'+decimalArgument(String(number)),started);
+  }
+  async invalidateCommentHistory(operation:string,number:string|number): Promise<void> {
+    const keys=this.commentHistoryKeys(operation,number);
+    const pair=keys.length===1?[keys[0],keys[0]]:keys;
+    await this.store.exec('UPDATE jobs SET etag=NULL WHERE key IN (?,?)'+(this.store.backend==='sqlite'?' AND etag IS NOT NULL':''),...pair);
+    await this.store.exec('UPDATE collections SET etag=NULL WHERE key IN (?,?)'+(this.store.backend==='sqlite'?' AND etag IS NOT NULL':''),...pair);
+  }
+  async materializedCommentHistories(operation:string,number:string|number): Promise<string[]> {
+    const keys=this.commentHistoryKeys(operation,number),found:string[]=[];
+    for(const key of keys)if((await this.store.exec('SELECT key FROM collections WHERE key=?',key)).toArray().length)found.push(key);
+    return found.length?found:[keys[0]];
+  }
   async observeCommentRemoval(kind:string,id:string,started:number): Promise<void> {
     if(!this.store.transactional)return this.atomic(state=>RepositoryState.prototype.observeCommentRemoval.call(state,kind,id,started));
-    // Keep the fence strictly after this refresh start so a same-millisecond
-    // older listing cannot pass put()'s observed>started check.
-    const observed=Math.max(Date.now(),started+1);
-    await this.store.exec('UPDATE resources SET observed=? WHERE kind=? AND id=? AND tombstone=0 AND observed<?',observed,kind,id,observed);
+    await this.observeCommentRemovals(kind,[id],started);
+  }
+  async observeCommentRemovals(kind:string,ids:string[],started:number): Promise<void> {
+    if(!this.store.transactional)return this.atomic(state=>RepositoryState.prototype.observeCommentRemovals.call(state,kind,ids,started));
+    // Stamp the history read start. An older listing then loses put()'s
+    // observed>started check, including a same-millisecond delta once the
+    // history fence rejects the tie.
+    for(let offset=0;offset<ids.length;offset+=64){
+      const chunk=ids.slice(offset,offset+64);if(!chunk.length)continue;
+      for(const id of chunk)await this.store.exec('UPDATE resources SET observed=? WHERE kind=? AND id=?',started,kind,id);
+    }
+  }
+  async restoreCommentMembership(key:string,id:string,started:number): Promise<void> {
+    const row=(await this.store.exec<any>('SELECT data,tombstone,observed FROM resources WHERE kind=? AND id=?',key.startsWith('review_comments:')?'review_comments':'issue_comments',id)).toArray()[0];
+    if(!row || row.tombstone)return;
+    const received=(await this.decode(row.data))?.__tauceti_received_at || 0;
+    // A newer writer owns the row. Keep its membership decision instead of
+    // restoring a snapshot ID whose put() was rejected.
+    if(row.observed>started || received>0 && row.observed===started)return;
+    await this.membership(key,id,true);
+  }
+  async commentRemovedByHistory(row:{observed:number,data?:string},started:number): Promise<boolean> {
+    const received=row.data?(await this.decode(row.data))?.__tauceti_received_at || 0:0;
+    // Same-millisecond webhooks stay. A delta or refresh stamped at the same
+    // start loses to the complete history snapshot.
+    return row.observed<started || row.observed===started && !(received>0);
   }
   async membership(key:string,id:string,included:boolean): Promise<void> {
     if(!this.store.transactional)return this.atomic(state=>RepositoryState.prototype.membership.call(state,key,id,included));
@@ -1270,8 +1338,8 @@ export class RepositoryState extends DurableObject<Env> {
       const operation=event==='issue_comment'?'issue_comments':'review_comments';
       const number=body.issue?.number || body.pull_request?.number;
       const row=comment(body.comment); const accepted=await this.put(operation,String(row.id),row,pointer.received,deleted,String(number),true);
-      const key=queryKey({operation,args:{number}});
-      if (accepted) await this.membership(key,String(row.id),!deleted);
+      if (accepted) for(const key of await this.materializedCommentHistories(operation,number)) await this.membership(key,String(row.id),!deleted);
+      if (accepted) await this.invalidateCommentHistory(operation,number);
       repairs.push({q:{repository:repo.name,operation,args:{number}},priority:0,dirtyIfMissing:true});
       if (operation==='review_comments')repairs.push({q:{repository:repo.name,operation:'review_threads',args:{number}},priority:2,dirty:true});
     }
@@ -1930,6 +1998,13 @@ export class RepositoryState extends DurableObject<Env> {
       if(this.store.backend==='postgres')await this.store.transaction(tx=>tx.exec('UPDATE jobs SET started=? WHERE key=?',job.started,job.key),'other','pr_read_start');
       else await this.store.exec('UPDATE jobs SET started=? WHERE key=?',job.started,job.key);
     }
+    // Page-one retries after a quota wait must observe from the actual read.
+    // Once paging has staged a snapshot, keep the original start.
+    if(!supplied && (job.page||1)===1 && !job.cursor && !job.nested && ['issue_comment_delta','issue_comments','review_comments','review_threads'].includes(q.operation)){
+      const fresh=Date.now();
+      job={...job,started:fresh};
+      await this.store.exec('UPDATE jobs SET started=? WHERE key=?',fresh,job.key);
+    }
     const started=job.started || Date.now();
     if (!job.started) {
       job.start_generation=job.generation || 0;
@@ -1944,6 +2019,26 @@ export class RepositoryState extends DurableObject<Env> {
     const response=supplied?null:await stub(this.env.INSTALLATIONS,repo.installation).fetch('https://internal/read',{method:'POST',headers:{'x-request-id':crypto.randomUUID()},body:JSON.stringify({repository:repo,query:upstream,cursor:job.cursor,page:job.page,api:job.api,nested,etag:job.page===1 && !job.nested && q.operation!=='workflow_runs'?job.etag:undefined})});
     const result:any=supplied?{...supplied}:await response!.json();
     if(result.deferred)await this.noteQuotaRestriction(result);
+    if(!supplied && q.operation==='issue_comment_delta' && result.data && !result.unchanged && !result.deferred && !result.unavailable && (job.page||1)>1){
+      const scan=await this.meta('issue_comment_delta_scan') || {};
+      const watermark=Number(scan.watermark || await this.meta('issue_comment_delta_watermark') || 0);
+      const catchUp=watermark>0 && started-watermark>300000;
+      const restarts=Number(scan.restarts || 0);
+      // A long catch-up can miss a row that shifts across a page boundary.
+      // Recheck the first page before retiring that window, and bound restarts.
+      if(catchUp && scan.page1etag && restarts<2){
+        const check=await stub(this.env.INSTALLATIONS,repo.installation).fetch('https://internal/read',{method:'POST',headers:{'x-request-id':crypto.randomUUID()},body:JSON.stringify({repository:repo,query:q,page:1,api:'core',etag:scan.page1etag})});
+        const verified:any=await check.json();
+        if(!verified.unchanged){
+          await this.setMeta('issue_comment_delta_scan',{page1etag:null,restarts:restarts+1,watermark});
+          result.restart=true;result.cursor=undefined;result.data=undefined;
+        }
+      } else if(catchUp && restarts>=2) result.holdWatermark=true;
+    }
+    if(!supplied && q.operation==='issue_comment_delta' && (job.page||1)===1 && result.etag){
+      const scan=await this.meta('issue_comment_delta_scan') || {};
+      await this.setMeta('issue_comment_delta_scan',{page1etag:result.etag,restarts:Number(scan.restarts || 0),watermark:scan.watermark ?? await this.meta('issue_comment_delta_watermark')});
+    }
     this.traceRepair('refresh_response',job);
     const objects=new Map<string,string>(),encodings=new Map<string,string>();
     const prefix=`staging/${repo.id}/${encodeURIComponent(job.key)}/${started}/`;
@@ -2136,6 +2231,15 @@ export class RepositoryState extends DurableObject<Env> {
         const validator=(await this.store.exec<any>('SELECT etag FROM jobs WHERE key=?',job.key)).toArray()[0]?.etag;
         if(!job.etag || validator!==job.etag || !row || row.observed>started){await this.rearmPR(job);return;}
       }
+      if(q.operation==='issue_comments' || q.operation==='review_comments'){
+        const validator=(await this.store.exec<any>('SELECT etag FROM jobs WHERE key=?',job.key)).toArray()[0]?.etag;
+        const collection=(await this.store.exec<any>('SELECT etag FROM collections WHERE key=?',job.key)).toArray()[0];
+        if(!job.etag || validator!==job.etag || collection?.etag && collection.etag!==job.etag){
+          await this.store.exec('UPDATE jobs SET started=NULL,etag=NULL,dirty=1,due=?,cursor=NULL,page=1,api=NULL,wait_reason=NULL WHERE key=?',Date.now(),job.key);
+          return;
+        }
+        if(q.args?.number)await this.recordCommentHistoryFence(q.operation,q.args.number,started);
+      }
       await this.store.exec('DELETE FROM meta WHERE key=?',stagingStateKey(job.key));
       await this.store.exec('UPDATE collections SET verified=? WHERE key=?',Date.now(),job.key);
       await this.finishJob(job,q,job.etag); return;
@@ -2169,6 +2273,7 @@ export class RepositoryState extends DurableObject<Env> {
     const publicationStore=this.store;
     if(this.store.backend==='postgres')this.store=new ReadCacheStore(publicationStore);
     const kind=this.kind(q), memberIDs=new Set<string>(), acceptedIDs=new Set<string>();
+    const deltaParents=new Map<string,{fence:number,keys:string[],dirty:boolean}>();
     const changedNumbers=new Set<number>(), changedHeads=new Set<number>();
     if (scalar!==undefined || ['pr','repository','statuses'].includes(q.operation)) {
       if(q.operation==='pr'){
@@ -2182,12 +2287,26 @@ export class RepositoryState extends DurableObject<Env> {
         if (q.operation==='issue_comment_delta') {
           const number=String(row.issue_url || '').match(/\/issues\/([1-9][0-9]*)$/)?.[1];
           if(!number)throw Error('malformed comment issue');
+          const before=(await this.store.exec<any>('SELECT data,tombstone FROM resources WHERE kind=? AND id=?','issue_comments',id)).toArray()[0];
           if (await this.put('issue_comments',id,row,started,false,number)) {
             acceptedIDs.add(id);
-            // put() already compared the pre-write observed fence. A newer
-            // full-history removal rejects the older row there. Do not re-read
-            // observed after put(), which writes Date.now() for this same delta.
-            await this.membership(queryKey({operation:'issue_comments',args:{number:decimalArgument(number)}}),id,true);
+            let cached=deltaParents.get(number);
+            if(!cached){
+              cached={fence:await this.commentHistoryFence('issue_comments',number),keys:await this.materializedCommentHistories('issue_comments',number),dirty:false};
+              deltaParents.set(number,cached);
+            }
+            // A completed history, including an empty snapshot, fences older
+            // delta membership. History wins a same-start tie.
+            if(!before?.tombstone && !(cached.fence && started<=cached.fence)){
+              const prior=before?await this.decode(before.data):null;
+              let changed=!prior || prior.body!==row.body || (prior.updated_at || prior.updatedAt)!==(row.updated_at || row.updatedAt);
+              for(const key of cached.keys){
+                const present=(await this.store.exec('SELECT id FROM members WHERE collection=? AND id=?',key,id)).toArray().length>0;
+                if(!present)changed=true;
+                await this.membership(key,id,true);
+              }
+              if(changed)cached.dirty=true;
+            }
           }
           continue;
         }
@@ -2202,21 +2321,24 @@ export class RepositoryState extends DurableObject<Env> {
       // A repository-wide comment listing is not a complete per-PR history.
       // It updates the issue_comments rows it observed and leaves membership
       // of comments outside that page untouched.
+      if(q.operation==='issue_comment_delta'){
+        for(const [number,parent] of deltaParents)if(parent.dirty)await this.invalidateCommentHistory('issue_comments',number);
+      }
       if(q.operation!=='issue_comment_delta'){
       // Keep newer webhook membership when the reconciliation began before that event.
-      const prior=await this.scanRows('SELECT m.id,r.observed FROM members m LEFT JOIN resources r ON r.kind=? AND r.id=m.id WHERE m.collection=?',kind,job.key);
+      const prior=await this.scanRows('SELECT m.id,r.observed,r.data FROM members m LEFT JOIN resources r ON r.kind=? AND r.id=m.id WHERE m.collection=?',kind,job.key);
       // A REST offset can shift when another PR closes between pages. Absence
       // from that traversal cannot delete a previously observed open resource;
       // webhooks and delta surveys supply actual state changes instead.
       if(this.store instanceof ReadCacheStore)for(const row of prior)this.store.seed('SELECT id FROM members WHERE collection=? AND id=?',[job.key,row.id],[{id:row.id}]);
       const openInventory=['open_prs','open_issues'].includes(q.operation);
       const commentHistory=q.operation==='issue_comments' || q.operation==='review_comments';
-      for (const row of prior) if (!(openInventory && result.api==='core') && !memberIDs.has(row.id) && (commentHistory?row.observed<started:row.observed<=started)) {
+      const removed:string[]=[];
+      for (const row of prior) if (!(openInventory && result.api==='core') && !memberIDs.has(row.id) && (commentHistory?await this.commentRemovedByHistory(row,started):row.observed<=started)) {
         await this.membership(job.key,row.id,false);
-        // Membership removal alone leaves the resource writable. Advance the
-        // observed fence so an older comment delta cannot resurrect the row.
-        if(commentHistory)await this.observeCommentRemoval(kind,row.id,started);
+        if(commentHistory)removed.push(row.id);
       }
+      if(removed.length)await this.observeCommentRemovals(kind,removed,started);
       if(openInventory){
         const decided=new Set<string>();
         // Decide once per ID from the final stored resource, after every put.
@@ -2228,13 +2350,17 @@ export class RepositoryState extends DurableObject<Env> {
         }
       }else{
         if(this.store instanceof ReadCacheStore){const known=new Set(prior.map(row=>row.id));for(const id of memberIDs)this.store.seed('SELECT id FROM members WHERE collection=? AND id=?',[job.key,id],known.has(id)?[{id}]:[]);}
-        for(const id of memberIDs)await this.membership(job.key,id,true);
+        for(const id of memberIDs){
+          if(commentHistory)await this.restoreCommentMembership(job.key,id,started);
+          else await this.membership(job.key,id,true);
+        }
       }
       }
     }
     if (job.lease_id && (await this.store.exec<any>('SELECT lease_id FROM jobs WHERE key=?',job.key)).toArray()[0]?.lease_id!==job.lease_id) throw new LeaseLost();
     if (!(await this.store.exec('SELECT key FROM collections WHERE key=? AND complete=1',job.key)).toArray().length) await this.nextRevision('collection',job.key);
     await this.store.exec('INSERT INTO collections VALUES(?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET complete=1,verified=excluded.verified,revision=excluded.revision,etag=excluded.etag',job.key,q.operation,JSON.stringify(q.args || {}),1,Date.now(),(await this.revision()),job.page===1?result.etag || null:null);
+    if((q.operation==='issue_comments' || q.operation==='review_comments') && q.args?.number)await this.recordCommentHistoryFence(q.operation,q.args.number,started);
     if(this.store instanceof ReadCacheStore)this.store.seed('SELECT key FROM collections WHERE key=? AND complete=1',[job.key],[{key:job.key}]);
     await this.store.exec('DELETE FROM meta WHERE key=?',stagingStateKey(job.key));
     if(q.operation==='open_prs')await this.setMeta('pr_inventory_api',result.api);
@@ -2248,7 +2374,10 @@ export class RepositoryState extends DurableObject<Env> {
       result.data=undefined;scalar=undefined;this.preparedEncodings?.clear();
     }
     const deltaRepairs:{q:Query,priority:number,dirty?:boolean}[]=[];
-    if (q.operation==='issue_comment_delta') await this.setMeta(q.operation+'_watermark',started);
+    if (q.operation==='issue_comment_delta') {
+      if(!result.holdWatermark)await this.setMeta(q.operation+'_watermark',started);
+      await this.store.exec('DELETE FROM meta WHERE key=?','issue_comment_delta_scan');
+    }
     if (['pr_delta','issue_delta'].includes(q.operation)) {
       const operation=q.operation==='pr_delta'?'open_prs':'open_issues', inventory=queryKey({operation});
       for await (const row of this.publicationRows(q,rows,publicationStore)) {
@@ -2292,16 +2421,19 @@ export class RepositoryState extends DurableObject<Env> {
         ids.add(String(c.id)); await this.put('review_comments',String(c.id),c,started,false,String(q.args?.number));
         comments[published++]=undefined;
       }
-      const prior=await this.scanRows('SELECT m.id,r.observed FROM members m LEFT JOIN resources r ON r.kind=? AND r.id=m.id WHERE m.collection=?','review_comments',flatKey);
+      const prior=await this.scanRows('SELECT m.id,r.observed,r.data FROM members m LEFT JOIN resources r ON r.kind=? AND r.id=m.id WHERE m.collection=?','review_comments',flatKey);
       if(this.store instanceof ReadCacheStore)for(const row of prior)this.store.seed('SELECT id FROM members WHERE collection=? AND id=?',[flatKey,row.id],[{id:row.id}]);
-      for (const row of prior) if (!ids.has(row.id) && row.observed<started) {
+      const removed:string[]=[];
+      for (const row of prior) if (!ids.has(row.id) && await this.commentRemovedByHistory(row,started)) {
         await this.membership(flatKey,row.id,false);
-        await this.observeCommentRemoval('review_comments',row.id,started);
+        removed.push(row.id);
       }
+      if(removed.length)await this.observeCommentRemovals('review_comments',removed,started);
       if(this.store instanceof ReadCacheStore){const known=new Set(prior.map(row=>row.id));for(const id of ids)this.store.seed('SELECT id FROM members WHERE collection=? AND id=?',[flatKey,id],known.has(id)?[{id}]:[]);}
-      for (const id of ids) await this.membership(flatKey,id,true);
+      for (const id of ids) await this.restoreCommentMembership(flatKey,id,started);
       if (!(await this.store.exec('SELECT key FROM collections WHERE key=? AND complete=1',flatKey)).toArray().length) await this.nextRevision('collection',flatKey);
       await this.store.exec('INSERT INTO collections VALUES(?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET complete=1,verified=excluded.verified,revision=excluded.revision',flatKey,'review_comments',JSON.stringify(q.args),1,Date.now(),(await this.revision()),null);
+      if(q.args?.number)await this.recordCommentHistoryFence('review_comments',q.args.number,started);
       const dependent=(await this.store.exec<any>('SELECT * FROM jobs WHERE key=? AND wait_reason LIKE ?',flatKey,'primary%')).toArray()[0];
       if(dependent && !dependent.lease_id) {
         await this.finishJob({...dependent,start_generation:dependent.generation},{...q,operation:'review_comments'});

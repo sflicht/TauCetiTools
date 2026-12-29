@@ -135,6 +135,7 @@ test('an older comment delta cannot restore a comment dropped by a newer full-hi
   await state.put('pr','7',{number:7,state:'OPEN',headRefOid:'a'.repeat(40)});
   await state.put('issue_comments',row.id,row,Date.now()-1000,false,'7');
   await state.membership(key,row.id,true);
+  await db.prepare("UPDATE resources SET observed=? WHERE kind='issue_comments' AND id=?").run(Date.now()-1000,row.id);
   await state.enqueue({repository:'org/repo',operation:'issue_comment_delta'},0);
   await state.enqueue({repository:'org/repo',operation:'issue_comments',args:{number:7}},0);
   const deltaJob=await state.claim((await db.prepare("SELECT * FROM jobs WHERE key='issue_comment_delta:{}'").get()));
