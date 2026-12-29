@@ -1100,29 +1100,60 @@ export class RepositoryState extends DurableObject<Env> {
     await this.setAlarm(Date.now()+100);
   }
   commentDeltaHeld=false;
+  commentDeltaScheduled=0;
+  commentHistoryRejected=false;
+  commentHistoryKeys(number:string): string[] {
+    const canonical=queryKey({operation:'issue_comments',args:{number:decimalArgument(number)}});
+    const text=queryKey({operation:'issue_comments',args:{number}});
+    return canonical===text?[canonical]:[canonical,text];
+  }
+  async commentHistoryObsolete(number:string): Promise<boolean> {
+    const row=(await this.store.exec<any>("SELECT data FROM resources WHERE kind IN ('pr','issue') AND id=? ORDER BY kind DESC LIMIT 1",number)).toArray()[0];
+    const data=row?JSON.parse(row.data):null;
+    return Boolean(data?.state && data.state!=='OPEN');
+  }
   async markCommentHistories(rows:any[],repository:string): Promise<void> {
-    const stale=new Set<string>();
-    for(const row of rows){
-      const number=String(row.issue_url || '').match(/\/issues\/([1-9][0-9]*)$/)?.[1];
-      if(!number)throw Error('malformed comment issue');
-      const id=String(row.id),listed=String(row.updated_at || row.updatedAt || '');
-      const stored=(await this.store.exec<any>('SELECT updated FROM resources WHERE kind=? AND id=?','issue_comments',id)).toArray()[0];
-      if(!stored || listed && (!stored.updated || stored.updated<listed))stale.add(number);
+    const ids=[...new Set(rows.map(row=>String(row.id)))];
+    const stored=new Map<string,string>();
+    for(let offset=0;offset<ids.length;offset+=64){
+      const chunk=ids.slice(offset,offset+64);if(!chunk.length)continue;
+      for(const row of (await this.store.exec<any>('SELECT id,updated FROM resources WHERE kind=? AND id IN ('+chunk.map(()=>'?').join(',')+')','issue_comments',...chunk)).toArray())stored.set(row.id,row.updated);
     }
-    const parents=[...stale];
-    // Bound history refreshes scheduled by one delta publication.
-    this.commentDeltaHeld=parents.length>32;
-    for(const number of parents.slice(0,32)){
-      const keys=new Set([queryKey({operation:'issue_comments',args:{number:decimalArgument(number)}}),queryKey({operation:'issue_comments',args:{number}})]);
-      for(const key of keys){
-        const known=(await this.store.exec('SELECT key FROM collections WHERE key=?',key)).toArray().length || (await this.store.exec('SELECT key FROM jobs WHERE key=?',key)).toArray().length;
-        if(key!==queryKey({operation:'issue_comments',args:{number:decimalArgument(number)}}) && !known)continue;
-        await this.store.exec('UPDATE jobs SET etag=NULL WHERE key=?'+(this.store.backend==='sqlite'?' AND etag IS NOT NULL':''),key);
-        await this.store.exec('UPDATE collections SET etag=NULL WHERE key=?'+(this.store.backend==='sqlite'?' AND etag IS NOT NULL':''),key);
-        const args=JSON.parse(key.slice(key.indexOf(':')+1));
-        await this.enqueue({repository,operation:'issue_comments',args},0,Date.now(),true);
+    const stale=new Set<string>(await this.meta('issue_comment_delta_pending') || []);
+    for(const row of rows){
+      const number=String(row.issue_url || row.parent || '').match(/(?:\/issues\/)?([1-9][0-9]*)$/)?.[1];
+      if(!number)throw Error('malformed comment issue');
+      const id=String(row.id),listed=Date.parse(row.updated_at || row.updatedAt || '');
+      const previous=stored.get(id),have=previous?Date.parse(previous):NaN;
+      if(!stored.has(id) || Number.isFinite(listed) && (!Number.isFinite(have) || have<listed))stale.add(number);
+    }
+    const pending:string[]=[],jobs:{key:string,number:string}[]=[];
+    for(const number of stale){
+      if(await this.commentHistoryObsolete(number))continue;
+      for(const key of this.commentHistoryKeys(number)){
+        const known=key===this.commentHistoryKeys(number)[0] || (await this.store.exec('SELECT key FROM collections WHERE key=?',key)).toArray().length || (await this.store.exec('SELECT key FROM jobs WHERE key=?',key)).toArray().length;
+        if(!known)continue;
+        const job=(await this.store.exec<any>('SELECT dirty,due,wait_reason,attempt FROM jobs WHERE key=?',key)).toArray()[0];
+        // Already scheduled, or waiting on quota: keep that deadline and do not
+        // spend this pass's refresh budget on the same history again.
+        if(job?.wait_reason || job?.attempt>0){pending.push(number);continue;}
+        if(job?.dirty && job.due<=Date.now())continue;
+        jobs.push({key,number});
       }
     }
+    const budget=jobs.slice(0,32),held=jobs.slice(32);
+    this.commentDeltaScheduled=budget.length;
+    this.commentDeltaHeld=held.length>0 || pending.length>0 && budget.length===0;
+    for(const {key} of budget){
+      await this.store.exec('UPDATE jobs SET etag=NULL WHERE key IN (?,?)'+(this.store.backend==='sqlite'?' AND etag IS NOT NULL':''),key,key);
+      await this.store.exec('UPDATE collections SET etag=NULL WHERE key IN (?,?)'+(this.store.backend==='sqlite'?' AND etag IS NOT NULL':''),key,key);
+      const args=JSON.parse(key.slice(key.indexOf(':')+1));
+      await this.enqueue({repository,operation:'issue_comments',args},0,Date.now(),true);
+      await this.setMeta('comment_delta_refresh:'+key,1);
+    }
+    const remain=[...new Set([...held.map(job=>job.number),...pending])];
+    if(remain.length)await this.setMeta('issue_comment_delta_pending',remain);
+    else await this.store.exec('DELETE FROM meta WHERE key=?','issue_comment_delta_pending');
   }
   async ensureCommentDelta(): Promise<void> {
     // Existing repositories were configured before this listing existed.
@@ -1807,7 +1838,10 @@ export class RepositoryState extends DurableObject<Env> {
   async nextRefreshCursor(q:Query,result:any,started:number):Promise<string|undefined>{
     let next=result.cursor;
     if(['pr_delta','issue_delta','issue_comment_delta'].includes(q.operation) && Array.isArray(result.data)){
-      const watermark=(await this.meta(q.operation+'_watermark')) || started;
+      const saved=q.operation==='issue_comment_delta'?await this.meta('issue_comment_delta_watermark'):await this.meta(q.operation+'_watermark');
+      // First deployment looks back 72 hours so an already-stale edit is still
+      // inside the listing window. Later polls use the stored watermark.
+      const watermark=saved || (q.operation==='issue_comment_delta'?started-72*3600000:started);
       if(result.data.some((r:any)=>Date.parse(r.updatedAt || r.updated_at)<watermark-300000))next=undefined;
     }
     if(q.operation.startsWith('recent_') && Array.isArray(result.data) && result.data.some((r:any)=>Date.parse(r.updatedAt)<Date.now()-30*86400000))next=undefined;
@@ -1946,6 +1980,13 @@ export class RepositoryState extends DurableObject<Env> {
       if(this.store.backend==='postgres')await this.store.transaction(tx=>tx.exec('UPDATE jobs SET started=? WHERE key=?',job.started,job.key),'other','pr_read_start');
       else await this.store.exec('UPDATE jobs SET started=? WHERE key=?',job.started,job.key);
     }
+    // A delta-triggered history retry must observe from this read. Ordinary
+    // history retries keep the claim start they already stored.
+    if(!supplied && q.operation==='issue_comments' && (job.page||1)===1 && !job.cursor && !job.nested && await this.meta('comment_delta_refresh:'+job.key)){
+      const fresh=Date.now();
+      job={...job,started:fresh,etag:null};
+      await this.store.exec('UPDATE jobs SET started=?,etag=NULL WHERE key=?',fresh,job.key);
+    }
     const started=job.started || Date.now();
     if (!job.started) {
       job.start_generation=job.generation || 0;
@@ -1957,7 +1998,9 @@ export class RepositoryState extends DurableObject<Env> {
       if(error instanceof Error && error.message==='resource unavailable')throw new Error('staging page missing');
       throw error;
     }
-    const response=supplied?null:await stub(this.env.INSTALLATIONS,repo.installation).fetch('https://internal/read',{method:'POST',headers:{'x-request-id':crypto.randomUUID()},body:JSON.stringify({repository:repo,query:upstream,cursor:job.cursor,page:job.page,api:job.api,nested,etag:job.page===1 && !job.nested && q.operation!=='workflow_runs'?job.etag:undefined})});
+    const deltaRefresh=q.operation==='issue_comments' && await this.meta('comment_delta_refresh:'+job.key);
+    const heldListing=q.operation==='issue_comment_delta' && ((await this.meta('issue_comment_delta_pending')) || []).length;
+    const response=supplied?null:await stub(this.env.INSTALLATIONS,repo.installation).fetch('https://internal/read',{method:'POST',headers:{'x-request-id':crypto.randomUUID()},body:JSON.stringify({repository:repo,query:upstream,cursor:job.cursor,page:job.page,api:job.api,nested,etag:job.page===1 && !job.nested && q.operation!=='workflow_runs' && !deltaRefresh && !heldListing?job.etag:undefined})});
     const result:any=supplied?{...supplied}:await response!.json();
     if(result.deferred)await this.noteQuotaRestriction(result);
     this.traceRepair('refresh_response',job);
@@ -1965,9 +2008,9 @@ export class RepositoryState extends DurableObject<Env> {
     const prefix=`staging/${repo.id}/${encodeURIComponent(job.key)}/${started}/`;
     const publish=(!response || response.ok) && !result.continuation && !result.restart && !result.deferred && !result.unavailable && !result.error && !result.unchanged && result.data!==undefined;
     let preparedNext=publish?await this.nextRefreshCursor(q,result,started):undefined;
-    // One dispatch lists a bounded number of comment pages. A longer catch-up
-    // keeps the previous watermark and continues on the next due run.
-    if(q.operation==='issue_comment_delta' && preparedNext && (job.page || 1)>=5){preparedNext=undefined;result.commentDeltaCapped=true;}
+    // Keep the continuation cursor when this turn's page budget is spent.
+    // The next claim resumes at the following page instead of restarting.
+    if(q.operation==='issue_comment_delta' && preparedNext && (job.page || 1)>=5)result.commentDeltaCapped=true;
     const checkpoint=publish && job.page>1?await this.meta(stagingStateKey(job.key)):undefined;
     // Checkpointed pages are immutable. Load them before taking the publication
     // lock; the lease is checked again inside the transaction before use.
@@ -1977,7 +2020,10 @@ export class RepositoryState extends DurableObject<Env> {
       for(let offset=0;offset<pages.length;offset+=8)await this.repairAll(pages.slice(offset,offset+8).map(async page=>{const object=await this.env.ARCHIVE.get(stagedPageKey(checkpoint,prefix+page,started,page));if(!object)throw Error('staging page missing');objects.set(prefix+page,await object.text());}));
     }
     let staged:{key:string,expires:number}|undefined;
-    if(publish){const text=JSON.stringify(result.data);staged={key:prefix+job.page+'-'+crypto.randomUUID(),expires:Date.now()+86400000};await this.env.ARCHIVE.put(staged.key,text,{customMetadata:{expires:String(staged.expires)}});objects.set(prefix+job.page,text);}
+    if(publish){
+      const stagedData=q.operation==='issue_comment_delta' && Array.isArray(result.data)?result.data.map((row:any)=>({id:String(row.id),issue_url:row.issue_url,parent:String(row.issue_url || '').match(/\/issues\/([1-9][0-9]*)$/)?.[1],updated_at:row.updated_at || row.updatedAt})):result.data;
+      const text=JSON.stringify(stagedData);staged={key:prefix+job.page+'-'+crypto.randomUUID(),expires:Date.now()+86400000};await this.env.ARCHIVE.put(staged.key,text,{customMetadata:{expires:String(staged.expires)}});objects.set(prefix+job.page,text);
+    }
     const sizes=this.env.RECONCILIATION_TRACE==='true'?{staged_chars:[...objects.values()].reduce((n,text)=>n+text.length,0)}:undefined;
     this.traceRepair('publication_encode_pages',job,sizes);
     for(const text of objects.values()){
@@ -2155,6 +2201,20 @@ export class RepositoryState extends DurableObject<Env> {
         const validator=(await this.store.exec<any>('SELECT etag FROM jobs WHERE key=?',job.key)).toArray()[0]?.etag;
         if(!job.etag || validator!==job.etag || !row || row.observed>started){await this.rearmPR(job);return;}
       }
+      if(q.operation==='issue_comments'){
+        const validator=(await this.store.exec<any>('SELECT etag FROM jobs WHERE key=?',job.key)).toArray()[0]?.etag;
+        if(!job.etag || validator!==job.etag){
+          await this.store.exec('UPDATE jobs SET started=NULL,etag=NULL,dirty=1,due=?,cursor=NULL,page=1,api=NULL,wait_reason=NULL WHERE key=?',Date.now(),job.key);
+          return;
+        }
+      }
+      if(q.operation==='issue_comment_delta' && ((await this.meta('issue_comment_delta_pending')) || []).length){
+        await this.markCommentHistories([], (await this.meta('repository')).name);
+        if(this.commentDeltaHeld){
+          await this.store.exec('UPDATE jobs SET due=?,dirty=1,etag=NULL WHERE key=?',this.commentDeltaScheduled?Date.now():Date.now()+60000,job.key);
+          this.commentDeltaHeld=false;this.commentDeltaScheduled=0;return;
+        }
+      }
       await this.store.exec('DELETE FROM meta WHERE key=?',stagingStateKey(job.key));
       await this.store.exec('UPDATE collections SET verified=? WHERE key=?',Date.now(),job.key);
       await this.finishJob(job,q,job.etag); return;
@@ -2174,7 +2234,9 @@ export class RepositoryState extends DurableObject<Env> {
     const next=preparedNext;
     if (next) {
       if (next===job.cursor) throw new Error('repeated upstream cursor');
-      await this.store.exec('UPDATE jobs SET cursor=?,page=page+1,api=?,due=?,etag=? WHERE key=?',next,result.api,Date.now(),result.etag || job.etag,job.key); return;
+      // A spent page budget yields until the next turn, keeping this cursor.
+      const due=result.commentDeltaCapped?Date.now()+1000:Date.now();
+      await this.store.exec('UPDATE jobs SET cursor=?,page=page+1,api=?,due=?,etag=? WHERE key=?',next,result.api,due,result.etag || job.etag,job.key); return;
     }
     const rows:any[]=[]; let scalar:any;
     this.traceRepair('publication_decode_pages',job);
@@ -2209,6 +2271,7 @@ export class RepositoryState extends DurableObject<Env> {
           if ((!prior || prior.observed<=started) && (!before || before.headRefOid!==row.headRefOid)) changedHeads.add(row.number);
         }
         if (await this.put(kind,id,row,started,false,String(q.args?.number || q.args?.id || q.args?.sha || ''))) acceptedIDs.add(id);
+        else if(q.operation==='issue_comments')this.commentHistoryRejected=true;
       }
       // Keep newer webhook membership when the reconciliation began before that event.
       const prior=await this.scanRows('SELECT m.id,r.observed FROM members m LEFT JOIN resources r ON r.kind=? AND r.id=m.id WHERE m.collection=?',kind,job.key);
@@ -2219,6 +2282,7 @@ export class RepositoryState extends DurableObject<Env> {
       const openInventory=['open_prs','open_issues'].includes(q.operation);
       const commentHistory=q.operation==='issue_comments' || q.operation==='review_comments';
       for (const row of prior) if (!(openInventory && result.api==='core') && !memberIDs.has(row.id) && (commentHistory?row.observed<started:row.observed<=started)) await this.membership(job.key,row.id,false);
+      else if(commentHistory && !memberIDs.has(row.id))this.commentHistoryRejected=true;
       if(openInventory){
         const decided=new Set<string>();
         // Decide once per ID from the final stored resource, after every put.
@@ -2235,15 +2299,41 @@ export class RepositoryState extends DurableObject<Env> {
     }
     if (job.lease_id && (await this.store.exec<any>('SELECT lease_id FROM jobs WHERE key=?',job.key)).toArray()[0]?.lease_id!==job.lease_id) throw new LeaseLost();
     if (!(await this.store.exec('SELECT key FROM collections WHERE key=? AND complete=1',job.key)).toArray().length) await this.nextRevision('collection',job.key);
-    await this.store.exec('INSERT INTO collections VALUES(?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET complete=1,verified=excluded.verified,revision=excluded.revision,etag=excluded.etag',job.key,q.operation,JSON.stringify(q.args || {}),1,Date.now(),(await this.revision()),job.page===1?result.etag || null:null);
+    const deltaTriggered=q.operation==='issue_comments' && await this.meta('comment_delta_refresh:'+job.key);
+    const withhold=Boolean(deltaTriggered && this.commentHistoryRejected);
+    const historyEtag=withhold || q.operation==='issue_comment_delta' && (this.commentDeltaHeld || result.commentDeltaCapped)?null:job.page===1?result.etag || null:null;
+    await this.store.exec('INSERT INTO collections VALUES(?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET complete=1,verified=excluded.verified,revision=excluded.revision,etag=excluded.etag',job.key,q.operation,JSON.stringify(q.args || {}),1,Date.now(),(await this.revision()),historyEtag);
     if(this.store instanceof ReadCacheStore)this.store.seed('SELECT key FROM collections WHERE key=? AND complete=1',[job.key],[{key:job.key}]);
     await this.store.exec('DELETE FROM meta WHERE key=?',stagingStateKey(job.key));
     if(q.operation==='open_prs')await this.setMeta('pr_inventory_api',result.api);
-    await this.finishJob(job,q,job.page===1?result.etag || null:null);
+    await this.finishJob(job,q,historyEtag || undefined);
+    if(withhold){
+      await this.store.exec('UPDATE jobs SET etag=NULL,dirty=1,due=? WHERE key=?',Date.now(),job.key);
+      await this.store.exec('UPDATE collections SET etag=NULL WHERE key=?',job.key);
+    } else if(deltaTriggered) await this.store.exec('DELETE FROM meta WHERE key=?','comment_delta_refresh:'+job.key);
+    this.commentHistoryRejected=false;
     if (q.operation==='issue_comment_delta') {
-      if(!result.commentDeltaCapped && !this.commentDeltaHeld)await this.setMeta('issue_comment_delta_watermark',started);
-      else await this.store.exec('UPDATE jobs SET due=?,dirty=1 WHERE key=?',Date.now(),job.key);
-      this.commentDeltaHeld=false;
+      if(result.commentDeltaCapped){
+        // finishJob cleared the continuation. Restore it so the next turn
+        // resumes at the following page of the same listing window.
+        if(preparedNext)await this.store.exec('UPDATE jobs SET cursor=?,page=?,started=?,due=?,dirty=1,etag=NULL WHERE key=?',preparedNext,(job.page || 1)+1,started,Date.now(),job.key);
+      } else if(this.commentDeltaHeld){
+        await this.store.exec('UPDATE jobs SET due=?,dirty=1,etag=NULL WHERE key=?',this.commentDeltaScheduled?Date.now():Date.now()+60000,job.key);
+      } else {
+        const saved=await this.meta('issue_comment_delta_watermark');
+        const span=started-(saved || started-72*3600000);
+        const confirming=await this.meta('issue_comment_delta_confirm');
+        if(!confirming && span>300000){
+          // A long catch-up can miss a row that shifted across a page boundary.
+          // Keep the earlier lower bound for one confirming pass.
+          await this.setMeta('issue_comment_delta_confirm',saved || started-72*3600000);
+          await this.store.exec('UPDATE jobs SET due=?,dirty=1,etag=NULL WHERE key=?',Date.now(),job.key);
+        } else {
+          await this.setMeta('issue_comment_delta_watermark',started);
+          await this.store.exec('DELETE FROM meta WHERE key=?','issue_comment_delta_confirm');
+        }
+      }
+      this.commentDeltaHeld=false;this.commentDeltaScheduled=0;
     }
     // These paths now need only repair identities. Release payload strings
     // before building a large fan-out, while keeping detail/thread rows until

@@ -128,6 +128,149 @@ test('a quota deferral leaves comment history untouched and retries the delta',a
  }finally{globalThis.fetch=network;Date.now=real;await f.close();await i.close();}
 });
 
+test('a delta-triggered history does not cache a validator for a body it rejected',async()=>{
+ const f=await fixture(),{state,store}=f;
+ try{
+  const old=comment('old','2026-12-28T11:00:00Z'),middle=comment('middle','2026-12-28T11:10:00Z'),final=comment('final','2026-12-28T11:20:19Z');
+  await seedHistory(state,store,[old],'"old"');
+  await runDelta(state,store,[final]);
+  const job=await state.claim((await store.exec('SELECT * FROM jobs WHERE key=?','issue_comments:{"number":7}')).toArray()[0]);
+  let enter,release;const ready=new Promise(r=>enter=r),gate=new Promise(r=>release=r);
+  state.env={...state.env,INSTALLATIONS:{idFromName:id=>id,get:()=>({fetch:async()=>{enter();await gate;return Response.json({api:'core',data:[final],etag:'"final"'});}})}};
+  const refresh=state.refresh(job);await ready;
+  f.objects.set('middle',JSON.stringify({action:'edited',issue:{number:7},comment:middle}));
+  await state.ingest({repository:repo,key:'middle',event:'issue_comment',delivery:'middle',received:Date.now()});
+  release();await refresh;
+  assert.equal((await query(state)).data[0].body,'middle');
+  assert.equal((await store.exec('SELECT etag FROM jobs WHERE key=?','issue_comments:{"number":7}')).toArray()[0].etag,null);
+  assert.equal((await store.exec('SELECT etag FROM collections WHERE key=?','issue_comments:{"number":7}')).toArray()[0].etag,null);
+ }finally{await f.close();}
+});
+
+test('a capped listing resumes at the next page instead of restarting',async()=>{
+ const f=await fixture(),{state,store}=f;
+ try{
+  await state.setMeta('issue_comment_delta_watermark',Date.now()-60000);
+  await state.enqueue({repository:repo,operation:'issue_comment_delta'},0);
+  for(let page=1;page<=5;page++){
+   const job=await state.claim((await store.exec('SELECT * FROM jobs WHERE key=?','issue_comment_delta:{}')).toArray()[0]);
+   assert.equal(job.page,page);
+   await state.refresh(job,{api:'core',cursor:'next-'+page,data:[comment('current',new Date(Date.now()).toISOString().replace(/\.\d+Z$/,'Z'),String(page))]});
+  }
+  const held=(await store.exec('SELECT page,cursor FROM jobs WHERE key=?','issue_comment_delta:{}')).toArray()[0];
+  assert.equal(held.page,6);
+  assert.equal(held.cursor,'next-5');
+ }finally{await f.close();}
+});
+
+test('a held listing does not store an etag that would skip the next parent',async()=>{
+ const f=await fixture(),{state,store}=f;
+ try{
+  const rows=[];
+  for(let n=1;n<=33;n++){
+   await state.put('pr',String(n),{number:n,state:'OPEN',headRefOid:'a'.repeat(40)});
+   const body=comment('old','2026-12-28T11:00:00Z',String(1000+n));body.issue_url='https://api.github.com/repos/org/repo/issues/'+n;
+   await state.enqueue({repository:repo,operation:'issue_comments',args:{number:n}},0);
+   const job=(await store.exec('SELECT * FROM jobs WHERE key=?','issue_comments:'+JSON.stringify({number:n}))).toArray()[0];
+   await state.refresh(await state.claim(job),{api:'core',data:[body],etag:'"h'+n+'"'});
+   rows.push({...body,body:'edited',updated_at:'2026-12-28T12:00:00Z'});
+  }
+  await runDelta(state,store,rows);
+  const delta=(await store.exec('SELECT etag,dirty FROM jobs WHERE key=?','issue_comment_delta:{}')).toArray()[0];
+  assert.equal(delta.etag,null);
+  assert.deepEqual(await state.meta('issue_comment_delta_pending'),['33']);
+  await state.refresh(await state.claim((await store.exec('SELECT * FROM jobs WHERE key=?','issue_comment_delta:{}')).toArray()[0]),{api:'core',unchanged:true,etag:'"list"'});
+  const target=(await store.exec('SELECT dirty FROM jobs WHERE key=?','issue_comments:{"number":33}')).toArray()[0];
+  assert.equal(target.dirty,1);
+ }finally{await f.close();}
+});
+
+test('closed parents do not consume the refresh budget',async()=>{
+ const f=await fixture(),{state,store}=f;
+ try{
+  const rows=[];
+  for(let n=1;n<=33;n++){
+   await state.put('pr',String(n),{number:n,state:n===33?'OPEN':'CLOSED',headRefOid:'a'.repeat(40)});
+   const body=comment('old','2026-12-28T11:00:00Z',String(2000+n));body.issue_url='https://api.github.com/repos/org/repo/issues/'+n;
+   if(n===33){
+    await state.enqueue({repository:repo,operation:'issue_comments',args:{number:n}},0);
+    await state.refresh(await state.claim((await store.exec('SELECT * FROM jobs WHERE key=?','issue_comments:{"number":33}')).toArray()[0]),{api:'core',data:[body],etag:'"open"'});
+   }
+   rows.push({...body,body:'edited',updated_at:'2026-12-28T12:00:00Z'});
+  }
+  await runDelta(state,store,rows);
+  assert.equal((await store.exec('SELECT dirty FROM jobs WHERE key=?','issue_comments:{"number":33}')).toArray()[0].dirty,1);
+ }finally{await f.close();}
+});
+
+test('alias histories count against the refresh job budget',async()=>{
+ const f=await fixture(),{state,store}=f;
+ try{
+  for(let n=1;n<=20;n++){
+   await state.put('pr',String(n),{number:n,state:'OPEN',headRefOid:'a'.repeat(40)});
+   for(const number of [n,String(n)]){
+    await store.exec('INSERT INTO collections VALUES(?,?,?,?,?,?,?)','issue_comments:'+JSON.stringify({number}),'issue_comments',JSON.stringify({number}),1,Date.now(),1,'"h"');
+   }
+  }
+  const rows=Array.from({length:20},(_,i)=>{
+   const body=comment('new','2026-12-28T12:00:00Z',String(3000+i));body.issue_url='https://api.github.com/repos/org/repo/issues/'+(i+1);return body;
+  });
+  await runDelta(state,store,rows);
+  const dirty=(await store.exec("SELECT COUNT(*) n FROM jobs WHERE key LIKE 'issue_comments:%' AND dirty=1")).toArray()[0].n;
+  assert.ok(dirty<=32);
+  assert.ok((await state.meta('issue_comment_delta_pending') || []).length>0);
+ }finally{await f.close();}
+});
+
+test('a newer fractional timestamp is compared as an instant',async()=>{
+ const f=await fixture(),{state,store}=f;
+ try{
+  await seedHistory(state,store,[comment('old','2026-12-28T11:20:00Z')]);
+  await runDelta(state,store,[comment('edited','2026-12-28T11:20:00.500Z')]);
+  assert.equal((await store.exec('SELECT dirty FROM jobs WHERE key=?','issue_comments:{"number":7}')).toArray()[0].dirty,1);
+ }finally{await f.close();}
+});
+
+test('the first listing looks back far enough to see a two-hour-old edit',async()=>{
+ const f=await fixture(),{state,store}=f;
+ try{
+  const edited=comment('edited','2026-12-29T18:00:00Z');
+  await seedHistory(state,store,[comment('old','2026-12-29T16:00:00Z')]);
+  const real=Date.now;Date.now=()=>Date.parse('2026-12-29T20:00:00Z');
+  try{
+   await state.enqueue({repository:repo,operation:'issue_comment_delta'},0);
+   const job=await state.claim((await store.exec('SELECT * FROM jobs WHERE key=?','issue_comment_delta:{}')).toArray()[0]);
+   const recent=Array.from({length:100},(_,i)=>comment('bulk','2026-12-29T19:30:00Z',String(4000+i)));
+   await state.refresh(job,{api:'core',cursor:'page-2',data:recent});
+   const next=await state.claim((await store.exec('SELECT * FROM jobs WHERE key=?','issue_comment_delta:{}')).toArray()[0]);
+   assert.equal(next.page,2);
+   await state.refresh(next,{api:'core',data:[edited]});
+   assert.equal((await store.exec('SELECT dirty FROM jobs WHERE key=?','issue_comments:{"number":7}')).toArray()[0].dirty,1);
+  }finally{Date.now=real;}
+ }finally{await f.close();}
+});
+
+test('a confirming catch-up pass recovers an edit shifted across a page boundary',async()=>{
+ const f=await fixture(),{state,store}=f;
+ try{
+  const old=comment('old','2026-12-29T08:00:00Z');
+  await seedHistory(state,store,[old]);
+  const watermark=Date.now()-12*60000;
+  await state.setMeta('issue_comment_delta_watermark',watermark);
+  await state.enqueue({repository:repo,operation:'issue_comment_delta'},0);
+  const newer=Array.from({length:100},(_,i)=>comment('bulk',new Date(Date.now()-1000).toISOString().replace(/\.\d+Z$/,'Z'),String(5000+i)));
+  const first=await state.claim((await store.exec('SELECT * FROM jobs WHERE key=?','issue_comment_delta:{}')).toArray()[0]);
+  await state.refresh(first,{api:'core',cursor:'page-2',data:newer});
+  const second=await state.claim((await store.exec('SELECT * FROM jobs WHERE key=?','issue_comment_delta:{}')).toArray()[0]);
+  await state.refresh(second,{api:'core',data:[comment('tail',new Date(watermark-600000).toISOString())]});
+  assert.equal(await state.meta('issue_comment_delta_watermark'),watermark);
+  const confirm=await state.claim((await store.exec('SELECT * FROM jobs WHERE key=?','issue_comment_delta:{}')).toArray()[0]);
+  const shifted=[...newer.slice(1),{...old,body:'edited',updated_at:new Date(Date.now()-2000).toISOString().replace(/\.\d+Z$/,'Z')}];
+  await state.refresh(confirm,{api:'core',data:shifted});
+  assert.equal((await store.exec('SELECT dirty FROM jobs WHERE key=?','issue_comments:{"number":7}')).toArray()[0].dirty,1);
+ }finally{await f.close();}
+});
+
 test('cron recreates a missing comment delta job on an already configured repository',async()=>{
  const f=await fixture(),{state,store}=f;
  try{
