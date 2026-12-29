@@ -1096,8 +1096,40 @@ export class RepositoryState extends DurableObject<Env> {
     if(!this.store.transactional)return this.atomic(state=>RepositoryState.prototype.configure.call(state,name),'other','configure');
     const repo=repository(this.env,name); if (!repo) throw new Error('repository not allowed');
     await this.setMeta('repository',repo);
-    for (const operation of ['repository','refs','open_prs','open_issues','recent_prs','recent_issues','pr_delta','issue_delta']) await this.enqueue({repository:repo.name,operation},operation==='open_prs' || operation.endsWith('_delta')?0:10);
+    for (const operation of ['repository','refs','open_prs','open_issues','recent_prs','recent_issues','pr_delta','issue_delta','issue_comment_delta']) await this.enqueue({repository:repo.name,operation},operation==='open_prs' || operation.endsWith('_delta')?0:10);
     await this.setAlarm(Date.now()+100);
+  }
+  commentDeltaHeld=false;
+  async markCommentHistories(rows:any[],repository:string): Promise<void> {
+    const stale=new Set<string>();
+    for(const row of rows){
+      const number=String(row.issue_url || '').match(/\/issues\/([1-9][0-9]*)$/)?.[1];
+      if(!number)throw Error('malformed comment issue');
+      const id=String(row.id),listed=String(row.updated_at || row.updatedAt || '');
+      const stored=(await this.store.exec<any>('SELECT updated FROM resources WHERE kind=? AND id=?','issue_comments',id)).toArray()[0];
+      if(!stored || listed && (!stored.updated || stored.updated<listed))stale.add(number);
+    }
+    const parents=[...stale];
+    // Bound history refreshes scheduled by one delta publication.
+    this.commentDeltaHeld=parents.length>32;
+    for(const number of parents.slice(0,32)){
+      const keys=new Set([queryKey({operation:'issue_comments',args:{number:decimalArgument(number)}}),queryKey({operation:'issue_comments',args:{number}})]);
+      for(const key of keys){
+        const known=(await this.store.exec('SELECT key FROM collections WHERE key=?',key)).toArray().length || (await this.store.exec('SELECT key FROM jobs WHERE key=?',key)).toArray().length;
+        if(key!==queryKey({operation:'issue_comments',args:{number:decimalArgument(number)}}) && !known)continue;
+        await this.store.exec('UPDATE jobs SET etag=NULL WHERE key=?'+(this.store.backend==='sqlite'?' AND etag IS NOT NULL':''),key);
+        await this.store.exec('UPDATE collections SET etag=NULL WHERE key=?'+(this.store.backend==='sqlite'?' AND etag IS NOT NULL':''),key);
+        const args=JSON.parse(key.slice(key.indexOf(':')+1));
+        await this.enqueue({repository,operation:'issue_comments',args},0,Date.now(),true);
+      }
+    }
+  }
+  async ensureCommentDelta(): Promise<void> {
+    // Existing repositories were configured before this listing existed.
+    const repo=(await this.meta('repository'))?.name;if(!repo)return;
+    const q={repository:repo,operation:'issue_comment_delta'};
+    if((await this.store.exec('SELECT key FROM jobs WHERE key=?',queryKey(q))).toArray().length)return;
+    await this.enqueue(q,0);
   }
   async recordReviewStart(comment:any,received:number):Promise<void> {
     const marker=String(comment.body || '').match(/<!--tauceti-review-in-progress (.*?)-->/s);
@@ -1320,7 +1352,7 @@ export class RepositoryState extends DurableObject<Env> {
     ]);
   }
 
-  kind(q:Query): string { return ['open_prs','recent_prs','pr','pr_delta'].includes(q.operation)?'pr':['open_issues','recent_issues','issue_delta'].includes(q.operation)?'issue':q.operation; }
+  kind(q:Query): string { return ['open_prs','recent_prs','pr','pr_delta'].includes(q.operation)?'pr':['open_issues','recent_issues','issue_delta'].includes(q.operation)?'issue':q.operation==='issue_comment_delta'?'issue_comments':q.operation; }
   async statusRows(q:Query,allowObserved=false):Promise<any[]|null> {
     const key=queryKey(q),complete=await this.complete(q);
     if(!complete && !allowObserved)return null;
@@ -1594,7 +1626,7 @@ export class RepositoryState extends DurableObject<Env> {
     return {...result,data:rows.slice(offset,end),...(end<rows.length?{cursor:id+':'+end}:{})};
   }
   async interval(q:Query): Promise<number> {
-    if (q.operation==='pr_delta' || q.operation==='issue_delta') return 60000;
+    if (q.operation==='pr_delta' || q.operation==='issue_delta' || q.operation==='issue_comment_delta') return 60000;
     if (q.operation==='open_prs') {
       const unknown=(await this.store.exec("SELECT s.number FROM members m "+collectionJoin(this.store)+" survey_inventory s ON s.number=m.id WHERE m.collection=? AND json_extract(s.data,'$.state')='OPEN' AND json_extract(s.data,'$.mergeable')='UNKNOWN' LIMIT 1",queryKey(q))).toArray().length>0;
       return unknown?60000:300000;
@@ -1774,9 +1806,9 @@ export class RepositoryState extends DurableObject<Env> {
   }
   async nextRefreshCursor(q:Query,result:any,started:number):Promise<string|undefined>{
     let next=result.cursor;
-    if(['pr_delta','issue_delta'].includes(q.operation) && Array.isArray(result.data)){
+    if(['pr_delta','issue_delta','issue_comment_delta'].includes(q.operation) && Array.isArray(result.data)){
       const watermark=(await this.meta(q.operation+'_watermark')) || started;
-      if(result.data.some((r:any)=>Date.parse(r.updatedAt)<watermark-300000))next=undefined;
+      if(result.data.some((r:any)=>Date.parse(r.updatedAt || r.updated_at)<watermark-300000))next=undefined;
     }
     if(q.operation.startsWith('recent_') && Array.isArray(result.data) && result.data.some((r:any)=>Date.parse(r.updatedAt)<Date.now()-30*86400000))next=undefined;
     return next;
@@ -1932,7 +1964,10 @@ export class RepositoryState extends DurableObject<Env> {
     const objects=new Map<string,string>(),encodings=new Map<string,string>();
     const prefix=`staging/${repo.id}/${encodeURIComponent(job.key)}/${started}/`;
     const publish=(!response || response.ok) && !result.continuation && !result.restart && !result.deferred && !result.unavailable && !result.error && !result.unchanged && result.data!==undefined;
-    const preparedNext=publish?await this.nextRefreshCursor(q,result,started):undefined;
+    let preparedNext=publish?await this.nextRefreshCursor(q,result,started):undefined;
+    // One dispatch lists a bounded number of comment pages. A longer catch-up
+    // keeps the previous watermark and continues on the next due run.
+    if(q.operation==='issue_comment_delta' && preparedNext && (job.page || 1)>=5){preparedNext=undefined;result.commentDeltaCapped=true;}
     const checkpoint=publish && job.page>1?await this.meta(stagingStateKey(job.key)):undefined;
     // Checkpointed pages are immutable. Load them before taking the publication
     // lock; the lease is checked again inside the transaction before use.
@@ -2159,6 +2194,10 @@ export class RepositoryState extends DurableObject<Env> {
         if(!scalar?.number || String(scalar.number)!==String(q.args?.number))throw Error('malformed PR response');
         if(!await this.publishPR(scalar,started,job.pr_revision)){await this.rearmPR(job);return;}
       }else await this.put(q.operation,job.key,scalar===undefined?rows:scalar,started);
+    } else if (q.operation==='issue_comment_delta') {
+      // The listing is a dirty marker only. Comment bodies, membership and
+      // observation fences stay with the existing history and webhook writers.
+      await this.markCommentHistories(rows,repo.name);
     } else {
       for await (const row of this.publicationRows(q,rows,publicationStore)) {
         if (q.operation.startsWith('recent_') && Date.parse(row.updatedAt)<Date.now()-30*86400000) continue;
@@ -2201,6 +2240,11 @@ export class RepositoryState extends DurableObject<Env> {
     await this.store.exec('DELETE FROM meta WHERE key=?',stagingStateKey(job.key));
     if(q.operation==='open_prs')await this.setMeta('pr_inventory_api',result.api);
     await this.finishJob(job,q,job.page===1?result.etag || null:null);
+    if (q.operation==='issue_comment_delta') {
+      if(!result.commentDeltaCapped && !this.commentDeltaHeld)await this.setMeta('issue_comment_delta_watermark',started);
+      else await this.store.exec('UPDATE jobs SET due=?,dirty=1 WHERE key=?',Date.now(),job.key);
+      this.commentDeltaHeld=false;
+    }
     // These paths now need only repair identities. Release payload strings
     // before building a large fan-out, while keeping detail/thread rows until
     // their final publication pass has consumed them.
@@ -4081,7 +4125,7 @@ export class RepositoryState extends DurableObject<Env> {
         if (!(await this.meta('repository'))) {
           if(this.store.backend==='postgres')return json({ok:false,reason:'repository_unconfigured'},409);
           await this.configure((await req.json() as any).repository);
-        }
+        } else try {await this.ensureCommentDelta();} catch(error) {this.noteFailure('issue_comment_delta',error);}
         await this.optionalAsync('alarm',async ()=>(await this.setAlarm(Date.now()+100)));
         this.startStorageMaintenance();
         if(this.store.backend==='postgres')this.ctx.waitUntil(this.alarm());
