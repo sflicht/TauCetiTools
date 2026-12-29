@@ -364,11 +364,11 @@ test('requested and active lanes keep the open PR header boost',async()=>{
  }finally{await db.close();}
 });
 
-test('verification keeps the open_prs inventory ahead of an older review backlog',async()=>{
+test('verification keeps the open_prs inventory ahead of a slightly overdue review backlog',async()=>{
  const {state,db}=await fixture();
  try{
   const now=Date.now();
-  for(let n=1;n<=8;n++)db.prepare('INSERT INTO jobs(key,query,priority,due,lane) VALUES(?,?,?,?,?)').run('reviews:'+JSON.stringify({number:n}),JSON.stringify({operation:'reviews',args:{number:n}}),20,now-60*3600000,'verification');
+  for(let n=1;n<=8;n++)db.prepare('INSERT INTO jobs(key,query,priority,due,lane) VALUES(?,?,?,?,?)').run('reviews:'+JSON.stringify({number:n}),JSON.stringify({operation:'reviews',args:{number:n}}),20,now-30*60000,'verification');
   db.prepare('INSERT INTO jobs(key,query,priority,due,lane,page) VALUES(?,?,?,?,?,?)').run('open_prs:{}',JSON.stringify({operation:'open_prs'}),0,now-1000,'verification',1);
   await state.setMeta('repair_turn',17);
   assert.equal((await state.nextJob()).key,'open_prs:{}');
@@ -378,14 +378,49 @@ test('verification keeps the open_prs inventory ahead of an older review backlog
  }finally{await db.close();}
 });
 
-test('a dirty verification pr repair is selected ahead of older quiet reviews',async()=>{
+test('a dirty verification pr repair is selected ahead of slightly overdue reviews',async()=>{
  const {state,db}=await fixture();
  try{
   const now=Date.now();
-  for(let n=1;n<=8;n++)db.prepare('INSERT INTO jobs(key,query,priority,due,lane) VALUES(?,?,?,?,?)').run('reviews:'+JSON.stringify({number:n}),JSON.stringify({operation:'reviews',args:{number:n}}),20,now-60*3600000,'verification');
+  for(let n=1;n<=8;n++)db.prepare('INSERT INTO jobs(key,query,priority,due,lane) VALUES(?,?,?,?,?)').run('reviews:'+JSON.stringify({number:n}),JSON.stringify({operation:'reviews',args:{number:n}}),20,now-30*60000,'verification');
   db.prepare('INSERT INTO jobs(key,query,priority,due,lane,dirty,generation) VALUES(?,?,?,?,?,?,?)').run('pr:{"number":7}',JSON.stringify({operation:'pr',args:{number:7}}),0,now-1000,'verification',1,1);
   await state.setMeta('repair_turn',17);
   assert.equal((await state.nextJob()).key,'pr:{"number":7}');
+ }finally{await db.close();}
+});
+
+test('a REST UNKNOWN pr follow-up is selected before slightly overdue comment jobs',async()=>{
+ const {state,db}=await fixture();
+ try{
+  const now=Date.now();
+  for(let n=1;n<=8;n++)db.prepare('INSERT INTO jobs(key,query,priority,due,lane) VALUES(?,?,?,?,?)').run('issue_comments:'+JSON.stringify({number:n}),JSON.stringify({operation:'issue_comments',args:{number:n}}),20,now-30*60000,'verification');
+  db.prepare('INSERT INTO jobs(key,query,priority,due,lane,dirty,started,api) VALUES(?,?,?,?,?,?,?,?)').run('pr:{"number":7}',JSON.stringify({operation:'pr',args:{number:7}}),20,now-1000,'verification',0,now-5000,'core');
+  await state.setMeta('repair_turn',17);
+  assert.equal((await state.nextJob()).key,'pr:{"number":7}');
+ }finally{await db.close();}
+});
+
+test('a base-branch edit stays ahead of slightly overdue comment jobs after a read',async()=>{
+ const {state,db}=await fixture();
+ try{
+  const now=Date.now();
+  for(let n=1;n<=8;n++)db.prepare('INSERT INTO jobs(key,query,priority,due,lane) VALUES(?,?,?,?,?)').run('review_threads:'+JSON.stringify({number:n}),JSON.stringify({operation:'review_threads',args:{number:n}}),20,now-30*60000,'verification');
+  db.prepare('INSERT INTO jobs(key,query,priority,due,lane,dirty) VALUES(?,?,?,?,?,?)').run('pr:{"number":7}',JSON.stringify({operation:'pr',args:{number:7}}),20,now-1000,'verification',0);
+  await state.setMeta('repair_turn',17);
+  assert.equal((await state.nextJob()).key,'pr:{"number":7}');
+ }finally{await db.close();}
+});
+
+test('verification selection SQL is valid on PostgreSQL',async()=>{
+ const {state,db}=await fixture();
+ try{
+  const now=Date.now();
+  db.prepare('INSERT INTO jobs(key,query,priority,due,lane) VALUES(?,?,?,?,?)').run('pr:{"number":7}',JSON.stringify({operation:'pr',args:{number:7}}),20,now-1000,'verification');
+  db.prepare('INSERT INTO jobs(key,query,priority,due,lane) VALUES(?,?,?,?,?)').run('issue_comments:{"number":7}',JSON.stringify({operation:'issue_comments',args:{number:7}}),20,now-60*3600000,'verification');
+  await state.setMeta('repair_turn',17);
+  const job=await state.nextJob(new Set(['missing:{}']));
+  assert.equal(job.key,'issue_comments:{"number":7}');
+  if(process.env.TEST_POSTGRES_URL)assert.equal(state.store.backend,'postgres');
  }finally{await db.close();}
 });
 
