@@ -331,15 +331,15 @@ test('verification leaders prefer overdue comment histories over slightly overdu
    await insert(operation,1,20,now-60*3600000);
    await db.prepare("UPDATE jobs SET lane='verification' WHERE key=?").run(operation+':{"number":1}');
   }
-  // Turn 15 is a verification share and a header-boost cycle.
-  await state.setMeta('repair_turn',15);
+  // Turns 17 and 21 prefer verification on a header-boost cycle.
+  await state.setMeta('repair_turn',17);
   const first=await state.nextJob();
   assert.equal(first.lane,'verification');
-  assert.match(first.key,/^(issue_comments|review_threads):/);
+  assert.equal(first.key,'issue_comments:{"number":1}');
   await db.prepare('UPDATE jobs SET due=? WHERE key=?').run(now+3600000,first.key);
-  await state.setMeta('repair_turn',16);
+  await state.setMeta('repair_turn',21);
   const second=await state.nextJob();
-  assert.match(second.key,/^(issue_comments|review_threads):/);
+  assert.equal(second.key,'review_threads:{"number":1}');
  }finally{await db.close();}
 });
 
@@ -347,20 +347,45 @@ test('requested and active lanes keep the open PR header boost',async()=>{
  const {state,db}=await fixture();
  try{
   const now=Date.now();
-  const add=(key,lane,due,requested=null)=>db.prepare('INSERT INTO jobs(key,query,priority,due,lane,requested_at) VALUES(?,?,?,?,?,?)').run(key,JSON.stringify({operation:key.split(':')[0]}),0,due,lane,requested);
-  add('files:{"number":1}','active',now-60*3600000);
-  add('open_prs:{}','active',now-30*60000);
-  add('pr:{"number":2}','active',now-30*60000);
+  const add=async(key,lane,due,requested=null,dirty=0)=>db.prepare('INSERT INTO jobs(key,query,priority,due,lane,requested_at,dirty) VALUES(?,?,?,?,?,?,?)').run(key,JSON.stringify({operation:key.split(':')[0]}),0,due,lane,requested,dirty);
+  await add('files:{"number":1}','active',now-60*3600000);
+  await add('open_prs:{}','active',now-30*60000);
+  await add('pr:{"number":2}','active',now-30*60000);
   await state.setMeta('repair_turn',15);
   assert.equal((await state.nextJob()).key,'open_prs:{}');
   await db.prepare("UPDATE jobs SET due=? WHERE key='open_prs:{}'").run(now+3600000);
   await state.setMeta('repair_turn',16);
   assert.equal((await state.nextJob()).key,'pr:{"number":2}');
   await db.prepare('DELETE FROM jobs').run();
-  add('files:{"number":3}','requested',now-60*3600000);
-  add('pr:{"number":4}','requested',now-30*60000);
+  await add('files:{"number":3}','requested',now-60*3600000);
+  await add('pr:{"number":4}','requested',now-30*60000);
   await state.setMeta('repair_turn',15);
   assert.equal((await state.nextJob()).key,'pr:{"number":4}');
+ }finally{await db.close();}
+});
+
+test('verification keeps the open_prs inventory ahead of an older review backlog',async()=>{
+ const {state,db}=await fixture();
+ try{
+  const now=Date.now();
+  for(let n=1;n<=8;n++)db.prepare('INSERT INTO jobs(key,query,priority,due,lane) VALUES(?,?,?,?,?)').run('reviews:'+JSON.stringify({number:n}),JSON.stringify({operation:'reviews',args:{number:n}}),20,now-60*3600000,'verification');
+  db.prepare('INSERT INTO jobs(key,query,priority,due,lane,page) VALUES(?,?,?,?,?,?)').run('open_prs:{}',JSON.stringify({operation:'open_prs'}),0,now-1000,'verification',1);
+  await state.setMeta('repair_turn',17);
+  assert.equal((await state.nextJob()).key,'open_prs:{}');
+  await db.prepare("UPDATE jobs SET page=3,cursor='page-3',due=? WHERE key='open_prs:{}'").run(now-1000);
+  await state.setMeta('repair_turn',21);
+  assert.equal((await state.nextJob()).key,'open_prs:{}');
+ }finally{await db.close();}
+});
+
+test('a dirty verification pr repair is selected ahead of older quiet reviews',async()=>{
+ const {state,db}=await fixture();
+ try{
+  const now=Date.now();
+  for(let n=1;n<=8;n++)db.prepare('INSERT INTO jobs(key,query,priority,due,lane) VALUES(?,?,?,?,?)').run('reviews:'+JSON.stringify({number:n}),JSON.stringify({operation:'reviews',args:{number:n}}),20,now-60*3600000,'verification');
+  db.prepare('INSERT INTO jobs(key,query,priority,due,lane,dirty,generation) VALUES(?,?,?,?,?,?,?)').run('pr:{"number":7}',JSON.stringify({operation:'pr',args:{number:7}}),0,now-1000,'verification',1,1);
+  await state.setMeta('repair_turn',17);
+  assert.equal((await state.nextJob()).key,'pr:{"number":7}');
  }finally{await db.close();}
 });
 
